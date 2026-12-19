@@ -32,7 +32,7 @@ from aiogram.exceptions import TelegramNetworkError
 from aiogram.filters import Command, CommandStart
 from aiogram.types import BufferedInputFile, ErrorEvent, Message
 
-VERSION = "2026-11-17 · 14:40"
+VERSION = "2026-12-19 · порог 2,50"
 
 # ---------------------------------------------------------------- настройки
 
@@ -41,9 +41,8 @@ OPENER = "норка"             # чем бить первым ходом
 TOP_MOVES = 3                # сколько лучших ходов показывать
 SHOW_CANDIDATES = 5          # сколько вероятных кандидатов в строке
 LIST_LIMIT = 30              # /list
-JUNK_ZIPF = 2.0              # ниже этого слово считаем мусором словаря
-JUNK_TOLERANCE = 1.15        # на сколько хуже остаток допустим, чтобы взять чистое слово
-SCORE_SET_CAP = 900          # если живых больше — считаем по самым вероятным
+ANSWER_MIN_ZIPF = 2.50
+CONFIRMED_ANSWERS = ("арден", "бинго", "жарка", "мюсли", "тизер")
 SLOW_THRESHOLD = 400         # выше этого числа живых сначала пишем «считаю…»
 
 # Бот отвечает только в этих чатах. Пусто — работает везде (режим продажи).
@@ -107,9 +106,17 @@ def load_dictionary() -> tuple[list[str], np.ndarray]:
     return words, np.array(zipfs, dtype=np.float64)
 
 
-WORDS, ZIPF = load_dictionary()
+DICTIONARY_WORDS, DICTIONARY_ZIPF = load_dictionary()
+KNOWN_FREQUENCIES = dict(zip(DICTIONARY_WORDS, DICTIONARY_ZIPF))
+EXTRA_ANSWERS = [w for w in CONFIRMED_ANSWERS if w not in KNOWN_FREQUENCIES]
+WORDS = DICTIONARY_WORDS + EXTRA_ANSWERS
+ZIPF = np.concatenate((DICTIONARY_ZIPF, np.full(len(EXTRA_ANSWERS), ANSWER_MIN_ZIPF)))
 N_WORDS = len(WORDS)
 INDEX = {w: i for i, w in enumerate(WORDS)}
+SCOUTS = np.arange(len(DICTIONARY_WORDS))
+ANSWER_POOL = np.array([i for i, word in enumerate(WORDS)
+                        if ZIPF[i] >= ANSWER_MIN_ZIPF or word in CONFIRMED_ANSWERS],
+                       dtype=np.int64)
 
 # коды букв и количество каждой буквы в слове — для векторного отклика
 LET = np.zeros((N_WORDS, 5), dtype=np.uint8)
@@ -121,14 +128,15 @@ for i, w in enumerate(WORDS):
         CNT[i, c] += 1
 
 
-def weight_of(zipf: np.ndarray | float):
-    """Вес = вероятность, что слово загадано. Откалибровано на реальных ответах."""
-    return 3.4 / (1 + np.exp(-4 * (np.asarray(zipf, dtype=np.float64) - 2.7)))
+# Для модели используем оценки Zipf напрямую. Известным ответам без оценки
+# назначаем вес на уровне порога. В запасном списке нулевой оценке даём малый вес.
+WEIGHT = np.maximum(ZIPF, 0.00001)
 
 
-WEIGHT = weight_of(ZIPF)
-CLEAN = ZIPF >= JUNK_ZIPF          # приличное обиходное слово
-USABLE = ZIPF > 0                  # есть в частотном корпусе; нулевые — чаще обрезки
+def frequency_label(word: str, decimals: int) -> str:
+    if word in KNOWN_FREQUENCIES:
+        return f"{KNOWN_FREQUENCIES[word]:.{decimals}f}"
+    return "подтверждено"
 
 # ---------------------------------------------------------------- отклик
 
@@ -200,96 +208,75 @@ def fb_matrix(guess_idx: np.ndarray, answer_idx: np.ndarray, chunk: int = 96) ->
 @dataclass
 class Game:
     moves: list[tuple[str, str]] = field(default_factory=list)   # (слово, отклик)
-    alive: np.ndarray = field(default_factory=lambda: np.arange(N_WORDS))
+    alive: np.ndarray = field(default_factory=lambda: ANSWER_POOL.copy())
+    using_full_answers: bool = False
     billed: bool = False          # слово уже списано из квоты
 
 
-def recompute(game: Game) -> None:
-    """Пересчёт живых кандидатов с нуля по всем ходам — так не копятся ошибки."""
-    alive = np.arange(N_WORDS)
-    for word, resp in game.moves:
+def matching_answers(moves: list[tuple[str, str]], pool: np.ndarray) -> np.ndarray:
+    alive = pool
+    for word, response in moves:
         if not alive.size:
             break
-        gi = INDEX.get(word)
-        if gi is None:
-            # слова нет в словаре — считаем отклик напрямую
-            keep = [a for a in alive if feedback(word, WORDS[a]) == resp]
-            alive = np.array(keep, dtype=np.int64)
-            continue
-        codes = fb_matrix(np.array([gi]), alive)[0]
-        alive = alive[codes == code_of(resp)]
-    game.alive = alive
+        guess_idx = INDEX.get(word)
+        if guess_idx is None:
+            alive = np.array([i for i in alive if feedback(word, WORDS[i]) == response],
+                             dtype=np.int64)
+        else:
+            codes = fb_matrix(np.array([guess_idx]), alive)[0]
+            alive = alive[codes == code_of(response)]
+    return alive
+
+
+def recompute(game: Game) -> None:
+    """Применяем все ходы. Редкие ответы проверяем, если основной список пуст."""
+    game.alive = matching_answers(game.moves, ANSWER_POOL)
+    game.using_full_answers = False
+    if not game.alive.size:
+        game.alive = matching_answers(game.moves, np.arange(N_WORDS))
+        game.using_full_answers = bool(game.alive.size)
 
 
 def best_moves(game: Game) -> list[dict]:
-    """Оценка всех слов словаря как возможного хода. Меньше score — лучше."""
+    """На втором ходу максимизируем шанс закрыть слово к третьему."""
     alive = game.alive
-    if alive.size == 0:
+    if not alive.size:
         return []
 
-    # при огромном числе живых считаем по самым вероятным: вес редких ≈ 0
-    score_set = alive
-    if alive.size > SCORE_SET_CAP:
-        order = np.argsort(-WEIGHT[alive])[:SCORE_SET_CAP]
-        score_set = alive[np.sort(order)]
+    weights = WEIGHT[alive]
+    total = float(weights.sum())
+    direct_only = len(game.moves) in (2, MAX_ATTEMPTS - 1) or alive.size <= 2
+    guesses = alive if direct_only else np.union1d(SCOUTS, alive)
+    codes = fb_matrix(guesses, alive)
+    flat = codes.astype(np.int64) + np.arange(len(guesses))[:, None] * 243
 
-    w = WEIGHT[score_set]
-    total = float(w.sum())
-    if total <= 0:
-        w = np.ones_like(w)
-        total = float(w.sum())
+    counts = np.bincount(flat.ravel(), minlength=len(guesses) * 243).reshape(-1, 243)
+    masses = np.bincount(flat.ravel(), weights=np.tile(weights, len(guesses)),
+                         minlength=len(guesses) * 243).reshape(-1, 243)
+    strongest = np.zeros_like(masses)
+    np.maximum.at(strongest.ravel(), flat.ravel(), np.tile(weights, len(guesses)))
+    p_hit = masses[:, 242] / total
+    p_in_two = strongest.sum(axis=1) / total
+    remaining = (masses * counts).sum(axis=1) / total - p_hit
+    worst = counts[:, :242].max(axis=1)
+    if direct_only:
+        order = np.lexsort((remaining, -p_hit))
+    else:
+        order = np.lexsort((remaining, worst, -p_hit, -np.round(p_in_two, 12)))
 
-    all_idx = np.arange(N_WORDS)
-    codes = fb_matrix(all_idx, score_set)                     # N × A
-    flat = codes.astype(np.int64) + (all_idx[:, None] * 243)
-    M = np.bincount(flat.ravel(),
-                    weights=np.tile(w, N_WORDS),
-                    minlength=N_WORDS * 243).reshape(N_WORDS, 243)
-
-    remaining = (M ** 2).sum(axis=1) / total                  # ожидаемый остаток
-    groups = (M > 0).sum(axis=1)
-
-    alive_mask = np.zeros(N_WORDS, dtype=bool)
-    alive_mask[score_set] = True
-    p_hit = np.where(alive_mask, WEIGHT / total, 0.0)
-    p_hit = np.clip(p_hit, 0.0, 1.0)
-
-    score = remaining * (1 - p_hit) - p_hit * 0.6
-
-    # сортировка: score, затем лучшее деление (меньше остаток, больше групп)
-    order = np.lexsort((-groups, remaining, score))
-
-    # Фильтр мусора, два слоя.
-    # 1. Слова с нулевой частотой — это почти всегда обрезки словаря («бедст»,
-    #    «второ», «пробо»). Предлагать их бессмысленно: игра их не примет.
-    #    Из списка живых кандидатов они не исчезают, только из советов.
-    usable_order = order[USABLE[order]]
-    if usable_order.size:
-        order = usable_order
-    # 2. Среди оставшихся предпочитаем обиходное слово, если его остаток
-    #    хуже не более чем на 15 % (правило из ТЗ).
-    limit = float(remaining[order[0]]) * JUNK_TOLERANCE
-    clean_order = order[CLEAN[order]]
-    if clean_order.size and float(remaining[clean_order[0]]) <= limit:
-        order = clean_order
-
-    out = []
-    for i in order[:TOP_MOVES]:
-        out.append({
-            "word": WORDS[i],
-            "remaining": float(remaining[i]),
-            "p_hit": float(p_hit[i]),
-            "groups": int(groups[i]),
-            "is_candidate": bool(alive_mask[i]),
-            "clean": bool(CLEAN[i]),
-        })
-    return out
+    return [{
+        "word": WORDS[guesses[i]],
+        "remaining": float(remaining[i]),
+        "p_hit": float(p_hit[i]),
+        "p_in_two": float(p_in_two[i]),
+        "is_candidate": bool(p_hit[i]),
+    } for i in order[:TOP_MOVES]]
 
 
-def likely(game: Game, limit: int = SHOW_CANDIDATES) -> list[tuple[str, float]]:
+def likely(game: Game, limit: int = SHOW_CANDIDATES) -> list[str]:
     alive = game.alive
-    order = np.argsort(-WEIGHT[alive])[:limit]
-    return [(WORDS[alive[i]], float(ZIPF[alive[i]])) for i in order]
+    order = np.argsort(-WEIGHT[alive], kind="stable")[:limit]
+    return [WORDS[i] for i in alive[order]]
 
 # ---------------------------------------------------------------- память
 
@@ -513,8 +500,11 @@ async def render_answer(game: Game, message: Message, warnings: list[str]) -> st
     if alive.size == 1:
         return head + f"✅ <b>Это {WORDS[alive[0]].upper()}</b>\n\nНовое слово — /solve"
 
+    if game.using_full_answers:
+        head += "В пределах порога ответов нет. Проверяю редкие слова.\n\n"
+
     if alive.size == 2:
-        a, b = WORDS[alive[0]], WORDS[alive[1]]
+        a, b = likely(game, 2)
         return (head + f"Осталось два: <b>{a.upper()}</b> и <b>{b.upper()}</b>\n\n"
                 f"→ Бей <b>{a.upper()}</b>")
 
@@ -522,7 +512,7 @@ async def render_answer(game: Game, message: Message, warnings: list[str]) -> st
 
     probable = likely(game)
     if probable:
-        lines.append("\nВероятные: " + " ".join(f"{w}({z:.1f})" for w, z in probable))
+        lines.append("\nВероятные: " + " ".join(f"{w}({frequency_label(w, 1)})" for w in probable))
 
     # numpy считает секунды — уводим в поток, чтобы бот не подвисал для других
     moves = await asyncio.to_thread(best_moves, game)
@@ -530,9 +520,10 @@ async def render_answer(game: Game, message: Message, warnings: list[str]) -> st
         lines.append("\nЛучшие ходы:")
         for m in moves:
             tail = "  ← кандидат" if m["is_candidate"] else ""
+            finish = f" · к третьей {m['p_in_two']:.0%}" if used == 1 else ""
             lines.append(f"  <code>{m['word']}</code>   остаток {m['remaining']:.1f}   "
-                         f"шанс попасть {m['p_hit'] * 100:.0f}%{tail}")
-        if alive.size > left and left <= 2:
+                         f"шанс попасть {m['p_hit'] * 100:.0f}%{finish}{tail}")
+        if alive.size > left and left == 2:
             lines.append("\n<i>Кандидатов больше, чем попыток — бейте разведчика, "
                          "а не перебирайте по одному.</i>")
         lines.append(f"\n→ Бей <b>{moves[0]['word'].upper()}</b>")
@@ -566,7 +557,7 @@ async def cmd_new(message: Message):
     games[message.chat.id] = Game()
     await message.answer(
         f"🆕 <b>Новое слово.</b> Начинаем с чистого листа.\n\n"
-        f"Кандидатов: {N_WORDS}\n\n"
+        f"Кандидатов: {ANSWER_POOL.size}\n\n"
         f"→ Бей <b>{OPENER.upper()}</b>\n"
         f"<i>Лучшее первое слово: ставит Р на третью позицию и А на пятую — "
         f"самые частые буквы в этих местах.</i>\n\n"
@@ -599,7 +590,7 @@ async def cmd_hint(message: Message):
 async def cmd_state(message: Message):
     game = games.get(message.chat.id)
     if not game or not game.moves:
-        await message.answer(f"Ходов пока нет. Кандидатов {N_WORDS}.\n\n"
+        await message.answer(f"Ходов пока нет. Кандидатов {ANSWER_POOL.size}.\n\n"
                              f"→ Бей <b>{OPENER.upper()}</b>")
         return
     lines = ["📋 <b>Что известно</b>\n"]
@@ -621,7 +612,7 @@ async def cmd_list(message: Message):
         await message.answer("Кандидатов не осталось — ограничения противоречивы. /undo")
         return
     order = np.argsort(-WEIGHT[alive])[:LIST_LIMIT]
-    rows = [f"{WORDS[alive[i]]} ({ZIPF[alive[i]]:.2f})" for i in order]
+    rows = [f"{WORDS[i]} ({frequency_label(WORDS[i], 2)})" for i in alive[order]]
     tail = f"\n\n…и ещё {alive.size - len(rows)}" if alive.size > len(rows) else ""
     await message.answer(f"🔎 <b>Живые кандидаты ({alive.size})</b>\n\n"
                          + "\n".join(rows) + tail)
@@ -759,7 +750,7 @@ async def cmd_stat(message: Message):
 async def cmd_version(message: Message):
     await message.answer(
         f"🔖 <b>Версия: {VERSION}</b>\n\n"
-        f"Слов в словаре: {N_WORDS}\n"
+        f"Слов для ходов: {SCOUTS.size} · кандидатов: {ANSWER_POOL.size}\n"
         f"Платный режим: {'включён' if PAYWALL else 'выключен'}\n"
         f"Разрешённые чаты: {'все' if not ALLOWED_CHATS else len(ALLOWED_CHATS)}"
     )
@@ -883,7 +874,7 @@ async def on_error(event: ErrorEvent) -> None:
 
 
 async def main() -> None:
-    if not N_WORDS:
+    if not SCOUTS.size:
         raise SystemExit("Словарь пуст — положите dict_bot.txt рядом с bot.py.")
     load_data()
     bot = Bot(token=get_token(),
@@ -896,7 +887,8 @@ async def main() -> None:
     dp.errors.register(on_error)
 
     log.info("ВЕРСИЯ %s", VERSION)
-    log.info("Слов в словаре: %s · первый ход: %s", N_WORDS, OPENER)
+    log.info("Слов для ходов: %s · кандидатов: %s · первый ход: %s",
+             SCOUTS.size, ANSWER_POOL.size, OPENER)
     log.info("Разрешённые чаты: %s · руководители: %s",
              ALLOWED_CHATS or "(все — задайте ALLOWED_CHATS)",
              ADMIN_IDS or "(все — задайте ADMIN_IDS)")
