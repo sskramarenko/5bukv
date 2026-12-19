@@ -1,0 +1,41 @@
+name: Solver smoke test
+on: push
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt
+      - run: |
+          python - <<'PY'
+          import asyncio
+          import bot
+          assert bot.SCOUTS.size == 3530
+          assert bot.ANSWER_POOL.size == 1733
+          assert set(bot.CONFIRMED_ANSWERS) <= {bot.WORDS[i] for i in bot.ANSWER_POOL}
+          game = bot.Game()
+          bot.quota_tail = lambda message: ""
+          steps = [
+              ("норка", 37, "семит"),
+              ("семит", 8, "перед"),
+              ("перед", 1, "черед"),
+          ]
+          for guess, count, suggestion in steps:
+              game.moves.append((guess, bot.feedback(guess, "черед")))
+              bot.recompute(game)
+              assert game.alive.size == count, (guess, game.alive.size)
+              assert bot.best_moves(game)[0]["word"] == suggestion
+              assert suggestion.upper() in asyncio.run(bot.render_answer(game, None, []))
+          game.moves = [("взрез", "22222")]
+          bot.recompute(game)
+          assert game.using_full_answers and bot.likely(game) == ["взрез"]
+          game.moves = [("мюсли", "22222")]
+          bot.recompute(game)
+          assert not game.using_full_answers and bot.likely(game) == ["мюсли"]
+          print("Solver smoke test passed")
+          PY
